@@ -84,6 +84,23 @@ impl Bus {
         )
     }
 
+    // false only when the program answers that nothing is there, so a slow one isn't taken for gone
+    pub(crate) fn has_object(&self, destination: &str, path: &str, interface: &str) -> bool {
+        let Some(connection) = self.connection else {
+            return true;
+        };
+
+        let properties = Some("org.freedesktop.DBus.Properties");
+
+        let reply =
+            connection.call_method(Some(destination), path, properties, "GetAll", &interface);
+
+        !matches!(
+            reply,
+            Err(zbus::Error::MethodError(name, ..)) if name.as_str() == "org.freedesktop.DBus.Error.UnknownObject"
+        )
+    }
+
     pub fn set_property(
         &self,
         destination: &str,

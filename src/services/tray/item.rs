@@ -4,7 +4,7 @@ use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::Duration;
 
-use crate::{Argument, Bus, Service, Tray};
+use crate::{Argument, Bus, Service, Tray, Value};
 
 use super::icon;
 
@@ -101,7 +101,14 @@ impl TrayStatus {
  * that hangs never comes back, and that must not hold up the other icons;
  * every message is a change, and says whether the icon is one of them
  */
-pub fn follow(id: u32, owner: &str, path: &str, changes: &Receiver<bool>, gone: &AtomicBool) {
+pub fn follow(
+    id: u32,
+    owner: &str,
+    path: &str,
+    changes: &Receiver<bool>,
+    gone: &AtomicBool,
+    vanished: impl Fn(),
+) {
     let mut shown: Option<TrayItem> = None;
 
     while let Ok(mut icon_changed) = changes.recv() {
@@ -111,7 +118,12 @@ pub fn follow(id: u32, owner: &str, path: &str, changes: &Receiver<bool>, gone: 
             icon_changed |= more;
         }
 
-        let item = read(id, owner, path, shown.as_ref(), icon_changed);
+        // the watcher takes it out, which ends this loop
+        let Some(item) = read(id, owner, path, shown.as_ref(), icon_changed) else {
+            vanished();
+
+            continue;
+        };
 
         if shown.as_ref() == Some(&item) {
             continue;
@@ -151,12 +163,19 @@ fn read(
     path: &str,
     before: Option<&TrayItem>,
     icon_changed: bool,
-) -> TrayItem {
+) -> Option<TrayItem> {
     let bus = Bus::session();
 
     let property = |name: &str| bus.property(owner, path, INTERFACE, name);
 
-    let status = TrayStatus::from_name(property("Status").text());
+    let status = property("Status");
+
+    // qt takes the item off the bus as the program hides its icon or starts to quit, which can take a minute
+    if status == Value::Nothing && !bus.has_object(owner, path, INTERFACE) {
+        return None;
+    }
+
+    let status = TrayStatus::from_name(status.text());
 
     // a saved icon stays until the program says it changed, or its status asks for another
     let kept = before
@@ -172,7 +191,7 @@ fn read(
         menu => menu,
     };
 
-    TrayItem {
+    Some(TrayItem {
         id,
 
         name: String::from(property("Id").text()),
@@ -184,7 +203,7 @@ fn read(
         owner: String::from(owner),
         path: String::from(path),
         menu: String::from(menu),
-    }
+    })
 }
 
 // the program may take a while to answer, so nothing waits for it

@@ -55,10 +55,15 @@ enum Event {
 
     // a connection left the bus, and its items with it
     Left(String),
+
+    // the item with this number is gone from the bus, though its program is still there
+    Vanished(u32),
 }
 
 // an item being followed, and the ways to reach its thread
 struct Source {
+    id: u32,
+
     owner: String,
 
     path: String,
@@ -103,7 +108,11 @@ pub fn run() {
 
     thread::spawn(move || answer_properties(property_calls));
 
-    thread::spawn(move || answer_registrations(registrations, &events));
+    {
+        let events = events.clone();
+
+        thread::spawn(move || answer_registrations(registrations, &events));
+    }
 
     let mut sources = Vec::new();
 
@@ -112,7 +121,7 @@ pub fn run() {
     for event in received {
         match event {
             Event::Registered { service, caller } => {
-                if register(&mut sources, next_id, &service, &caller) {
+                if register(&mut sources, next_id, &service, &caller, &events) {
                     next_id += 1;
                 }
             }
@@ -127,12 +136,20 @@ pub fn run() {
                 }
             }
 
-            Event::Left(connection) => remove(&mut sources, &connection),
+            Event::Left(connection) => remove(&mut sources, |source| source.owner == connection),
+
+            Event::Vanished(id) => remove(&mut sources, |source| source.id == id),
         }
     }
 }
 
-fn register(sources: &mut Vec<Source>, id: u32, service: &str, caller: &str) -> bool {
+fn register(
+    sources: &mut Vec<Source>,
+    id: u32,
+    service: &str,
+    caller: &str,
+    events: &Sender<Event>,
+) -> bool {
     let (destination, path) = address(service, caller);
 
     let same_program = || same_process(&destination, caller);
@@ -159,7 +176,13 @@ fn register(sources: &mut Vec<Source>, id: u32, service: &str, caller: &str) -> 
     {
         let (owner, path, gone) = (owner.clone(), path.clone(), gone.clone());
 
-        thread::spawn(move || item::follow(id, &owner, &path, &receiver, &gone));
+        let events = events.clone();
+
+        let vanished = move || {
+            let _ = events.send(Event::Vanished(id));
+        };
+
+        thread::spawn(move || item::follow(id, &owner, &path, &receiver, &gone, vanished));
     }
 
     // the first read
@@ -168,6 +191,7 @@ fn register(sources: &mut Vec<Source>, id: u32, service: &str, caller: &str) -> 
     announce("StatusNotifierItemRegistered", &owner, &path);
 
     sources.push(Source {
+        id,
         owner,
         path,
         changes,
@@ -177,11 +201,11 @@ fn register(sources: &mut Vec<Source>, id: u32, service: &str, caller: &str) -> 
     true
 }
 
-fn remove(sources: &mut Vec<Source>, connection: &str) {
-    let before = sources.len();
+fn remove(sources: &mut Vec<Source>, leaving: impl Fn(&Source) -> bool) {
+    let mut removed = Vec::new();
 
     sources.retain(|source| {
-        if source.owner != connection {
+        if !leaving(source) {
             return true;
         }
 
@@ -194,22 +218,24 @@ fn remove(sources: &mut Vec<Source>, connection: &str) {
             &source.path,
         );
 
+        removed.push(source.id);
+
         false
     });
 
     // most connections that leave had no item, so nothing is redrawn
-    if sources.len() == before {
+    if removed.is_empty() {
         return;
     }
 
     let mut tray = Tray::write();
 
-    tray.items.retain(|item| item.owner != connection);
+    tray.items.retain(|item| !removed.contains(&item.id));
 
     if tray
         .menu
         .as_ref()
-        .is_some_and(|menu| menu.owner == connection)
+        .is_some_and(|menu| removed.contains(&menu.item))
     {
         tray.menu = None;
     }
