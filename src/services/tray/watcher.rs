@@ -135,7 +135,9 @@ pub fn run() {
 fn register(sources: &mut Vec<Source>, id: u32, service: &str, caller: &str) -> bool {
     let (destination, path) = address(service, caller);
 
-    if sources.len() >= MAX_ITEMS || !allowed(&destination, &path, caller) {
+    let same_program = || same_process(&destination, caller);
+
+    if sources.len() >= MAX_ITEMS || !allowed(&destination, &path, caller, same_program) {
         return false;
     }
 
@@ -230,13 +232,38 @@ fn address(service: &str, caller: &str) -> (String, String) {
 }
 
 /*
- * what a program may register: a plain path and name, and no connection but its
- * own, so it can't have the shell read and call another program's object
+ * what a program may register: a plain path and name, and no connection but one
+ * of its own, so it can't have the shell read and call another program's object.
+ * qt registers from one connection and names another it opened for the item
  */
-fn allowed(destination: &str, path: &str, caller: &str) -> bool {
+fn allowed(
+    destination: &str,
+    path: &str,
+    caller: &str,
+    same_program: impl FnOnce() -> bool,
+) -> bool {
     valid_path(path)
         && valid_name(destination)
-        && (!destination.starts_with(':') || destination == caller)
+        && (!destination.starts_with(':') || destination == caller || same_program())
+}
+
+// whether two connections belong to one process, as the bus knows it
+fn same_process(name: &str, other: &str) -> bool {
+    let process = |name: &str| {
+        let pid = Bus::session().call(
+            DBUS,
+            DBUS_PATH,
+            DBUS,
+            "GetConnectionUnixProcessID",
+            &[name.into()],
+        );
+
+        pid.number() as u32
+    };
+
+    let pid = process(name);
+
+    pid != 0 && pid == process(other)
 }
 
 // object path elements are letters, digits and underscores, and the path no longer than the bus allows
@@ -421,25 +448,30 @@ mod tests {
     fn lets_a_program_register_itself_only() {
         let path = "/org/ayatana/NotificationItem/steam";
 
-        assert!(allowed(
+        // ours says whether the destination is another of the caller's own connections
+        let check =
+            |destination: &str, path: &str, ours: bool| allowed(destination, path, ":1.7", || ours);
+
+        assert!(check(
             "org.kde.StatusNotifierItem-5-1",
             "/StatusNotifierItem",
-            ":1.7"
+            false
         ));
-        assert!(allowed(":1.7", path, ":1.7"));
+        assert!(check(":1.7", path, false));
 
-        // another program's connection
-        assert!(!allowed(":1.9", path, ":1.7"));
+        // qt's other connection, and another program's
+        assert!(check(":1.8", "/StatusNotifierItem", true));
+        assert!(!check(":1.9", path, false));
 
-        assert!(!allowed("", path, ":1.7"));
-        assert!(!allowed("org.kde.Item", "/a//b", ":1.7"));
-        assert!(!allowed("org.kde.Item", "/a/", ":1.7"));
-        assert!(!allowed("org.kde.Item", "/a b", ":1.7"));
-        assert!(!allowed("org kde", "/a", ":1.7"));
-        assert!(!allowed(
+        assert!(!check("", path, true));
+        assert!(!check("org.kde.Item", "/a//b", true));
+        assert!(!check("org.kde.Item", "/a/", true));
+        assert!(!check("org.kde.Item", "/a b", true));
+        assert!(!check("org kde", "/a", true));
+        assert!(!check(
             "org.kde.Item",
             &format!("/{}", "a".repeat(255)),
-            ":1.7"
+            true
         ));
     }
 }
