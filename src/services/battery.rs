@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::Duration;
 
 use crate::Service;
@@ -35,6 +36,23 @@ impl Service for Battery {
 
     fn interval() -> Duration {
         Duration::from_secs(5)
+    }
+
+    // a computer without a battery has nothing to poll, so the thread ends
+    fn listen() {
+        if !Self::read().present() {
+            return;
+        }
+
+        loop {
+            thread::sleep(Self::interval());
+
+            let mut battery = Self::write();
+
+            if !battery.update() {
+                battery.quiet();
+            }
+        }
     }
 
     fn update(&mut self) -> bool {
