@@ -159,9 +159,18 @@ pub(crate) fn read_hints(hints: &Value) -> Hints {
             _ => Urgency::default(),
         },
 
-        transient: hints.get("transient").bool(),
+        transient: flag(hints.get("transient")),
 
         category: (!category.is_empty()).then(|| String::from(category)),
+    }
+}
+
+// the spec says boolean, but scripts often send a number, like `notify-send -h int:transient:1`
+pub(crate) fn flag(hint: &Value) -> bool {
+    match hint {
+        Value::Bool(set) => *set,
+        Value::Number(number) => *number != 0.0,
+        _ => false,
     }
 }
 
@@ -204,6 +213,12 @@ mod tests {
         assert_eq!(read.urgency, Urgency::Critical);
         assert!(read.transient);
         assert_eq!(read.category.as_deref(), Some("im.received"));
+    }
+
+    #[test]
+    fn a_flag_sent_as_a_number_counts() {
+        assert!(read_hints(&hint_map([("transient", Value::Number(1.0))])).transient);
+        assert!(!read_hints(&hint_map([("transient", Value::Number(0.0))])).transient);
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::time::SystemTime;
 
 use crate::{Argument, Bus, Method, Notification, Notifications, Service, Value};
 
-use super::{Action, Reason, image_hint, read_hints};
+use super::{Action, Reason, flag, image_hint, read_hints};
 
 const NAME: &str = "org.freedesktop.Notifications";
 
@@ -89,7 +89,7 @@ fn notify(method: &Method) {
         actions,
         has_default,
 
-        resident: hint_values.get("resident").bool(),
+        resident: flag(hint_values.get("resident")),
 
         received: SystemTime::now(),
     };

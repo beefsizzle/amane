@@ -4,7 +4,7 @@ mod server;
 
 pub use notification::{Action, Notification, Urgency};
 
-pub(crate) use notification::read_hints;
+pub(crate) use notification::{flag, read_hints};
 
 use crate::Service;
 
