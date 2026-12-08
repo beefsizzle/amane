@@ -84,7 +84,7 @@ impl Bus {
         )
     }
 
-    // false only when the program answers that nothing is there, so a slow one isn't taken for gone
+    // false only when the program answers that nothing, or not this interface, is there: a slow one isn't gone
     pub(crate) fn has_object(&self, destination: &str, path: &str, interface: &str) -> bool {
         let Some(connection) = self.connection else {
             return true;
@@ -97,7 +97,10 @@ impl Bus {
 
         !matches!(
             reply,
-            Err(zbus::Error::MethodError(name, ..)) if name.as_str() == "org.freedesktop.DBus.Error.UnknownObject"
+            Err(zbus::Error::MethodError(name, ..)) if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.UnknownObject" | "org.freedesktop.DBus.Error.UnknownInterface"
+            )
         )
     }
 
