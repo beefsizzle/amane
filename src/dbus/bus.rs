@@ -1,36 +1,162 @@
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
 
-use zbus::blocking::Connection;
+use zbus::blocking::{Connection, MessageIterator};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
+use zbus::{MatchRule, Message};
 
 use super::{Argument, Value, convert};
 
 /*
  * one connection per bus for the whole program, every service thread shares
- * it; none when the bus could not be reached, and then every call answers
- * with nothing. it is tried once, so a bus that starts later needs a restart
+ * it; none when the bus could not be reached, and then every call answers with
+ * nothing. it is tried once, so a bus that starts later needs a restart
  */
-static SESSION: LazyLock<Option<Connection>> = LazyLock::new(|| Connection::session().ok());
+static SESSION: Slot = Slot::new("session", Connection::session);
 
-static SYSTEM: LazyLock<Option<Connection>> = LazyLock::new(|| Connection::system().ok());
+static SYSTEM: Slot = Slot::new("system", Connection::system);
+
+// the last connection that said why it stopped, as every stream on it hears the same reason
+static REPORTED: AtomicUsize = AtomicUsize::new(0);
+
+// how long a stream waits before following the bus onto a new connection
+const FOLLOW_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 pub struct Bus {
-    pub(crate) connection: Option<&'static Connection>,
+    slot: &'static Slot,
+}
+
+struct Slot {
+    name: &'static str,
+
+    open: fn() -> zbus::Result<Connection>,
+
+    // empty until it is first needed, and then the connection, or none without a bus
+    current: Mutex<Option<Option<&'static Connection>>>,
+
+    // asked for again on a new connection
+    owned: Mutex<Vec<String>>,
+}
+
+pub(crate) type Stream = Option<(&'static Connection, MessageIterator)>;
+
+impl Slot {
+    const fn new(name: &'static str, open: fn() -> zbus::Result<Connection>) -> Self {
+        Self {
+            name,
+            open,
+            current: Mutex::new(None),
+            owned: Mutex::new(Vec::new()),
+        }
+    }
+
+    /*
+     * zbus stops reading a connection for good when one message fails to read, and
+     * every stream on it ends. a new one is opened then, and the old one closed, so
+     * the bus lets go of its names; without a bus it is tried again on the next call
+     */
+    fn connection(&self) -> Option<&'static Connection> {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+
+        let connection = (*current.get_or_insert_with(|| (self.open)().ok().map(keep)))?;
+
+        if !connection.is_closed() {
+            return Some(connection);
+        }
+
+        let Ok(fresh) = (self.open)() else {
+            return Some(connection);
+        };
+
+        let fresh = keep(fresh);
+
+        let _ = connection.clone().close();
+
+        let owned = self.owned.lock().unwrap_or_else(PoisonError::into_inner);
+
+        // queued behind the old connection until the bus has seen it go
+        for name in owned.iter() {
+            let _ = fresh.request_name(name.as_str());
+        }
+
+        drop(owned);
+
+        eprintln!("amane: opened the {} bus again", self.name);
+
+        *current = Some(Some(fresh));
+
+        Some(fresh)
+    }
+}
+
+// a Method or stream made before may still point at a connection, so none is ever freed
+fn keep(connection: Connection) -> &'static Connection {
+    Box::leak(Box::new(connection))
 }
 
 impl Bus {
     // the user's own programs: media players, notifications, the tray
     pub fn session() -> Self {
-        Self {
-            connection: SESSION.as_ref(),
-        }
+        Self { slot: &SESSION }
     }
 
     // programs shared by every user: NetworkManager, UPower, logind
     pub fn system() -> Self {
-        Self {
-            connection: SYSTEM.as_ref(),
+        Self { slot: &SYSTEM }
+    }
+
+    pub(crate) fn connection(&self) -> Option<&'static Connection> {
+        self.slot.connection()
+    }
+
+    // the messages that match, on the connection open now
+    pub(crate) fn subscribe(&self, rule: &MatchRule<'static>) -> Stream {
+        let connection = self.connection()?;
+
+        let messages = MessageIterator::for_match_rule(rule.clone(), connection, None).ok()?;
+
+        Some((connection, messages))
+    }
+
+    /*
+     * the next message on a stream, which follows the bus onto a new connection
+     * once the old one stopped; none only without a bus. zbus hands every stream
+     * the reason it stopped reading as its last message
+     */
+    pub(crate) fn next_message(
+        &self,
+        rule: &MatchRule<'static>,
+        stream: &mut Stream,
+    ) -> Option<(&'static Connection, Message)> {
+        loop {
+            let (connection, messages) = stream.as_mut()?;
+
+            match messages.next() {
+                Some(Ok(message)) => return Some((*connection, message)),
+
+                Some(Err(error)) => {
+                    let address = *connection as *const Connection as usize;
+
+                    if REPORTED.swap(address, Ordering::Relaxed) != address {
+                        eprintln!(
+                            "amane: the {} bus connection stopped: {error}",
+                            self.slot.name
+                        );
+                    }
+                }
+
+                // the ended stream stays until a new one can be made, and ends again at once
+                None => {
+                    thread::sleep(FOLLOW_DELAY);
+
+                    if let Some(followed) = self.subscribe(rule) {
+                        *stream = Some(followed);
+                    }
+                }
+            }
         }
     }
 
@@ -46,7 +172,7 @@ impl Bus {
         method: &str,
         arguments: &[Argument],
     ) -> Value {
-        let Some(connection) = self.connection else {
+        let Some(connection) = self.connection() else {
             return Value::Nothing;
         };
 
@@ -86,7 +212,7 @@ impl Bus {
 
     // false only when the program answers that nothing, or not this interface, is there: a slow one isn't gone
     pub(crate) fn has_object(&self, destination: &str, path: &str, interface: &str) -> bool {
-        let Some(connection) = self.connection else {
+        let Some(connection) = self.connection() else {
             return true;
         };
 
@@ -130,7 +256,7 @@ impl Bus {
 
     // sent to everyone watching, and a failed send only means nobody hears it
     pub fn emit(&self, path: &str, interface: &str, name: &str, arguments: &[Argument]) {
-        let Some(connection) = self.connection else {
+        let Some(connection) = self.connection() else {
             return;
         };
 
@@ -147,7 +273,7 @@ impl Bus {
 
     // false when another program already owns the name, amane never takes it from them
     pub fn own(&self, name: &str) -> bool {
-        let Some(connection) = self.connection else {
+        let Some(connection) = self.connection() else {
             return false;
         };
 
@@ -155,9 +281,21 @@ impl Bus {
 
         let reply = connection.request_name_with_flags(name, flags);
 
-        matches!(
+        let owned = matches!(
             reply,
             Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner)
-        )
+        );
+
+        let mut names = self
+            .slot
+            .owned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        if owned && !names.iter().any(|known| known == name) {
+            names.push(String::from(name));
+        }
+
+        owned
     }
 }

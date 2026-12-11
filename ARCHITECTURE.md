@@ -239,7 +239,7 @@ Slow work stays off the main thread. Commands, file watching, image decoding, PA
 
 ## Errors, debugging and tests
 
-If the shell can't start, like when a Wayland protocol it needs is missing, it panics with `expect("failed to <verb> <thing>")`. A shell that can't start should say why and stop. Once it's running, failures don't take it down. A D-Bus call that fails returns `Value::Nothing`, a Service whose `listen` panics restarts, a worker job that panics loses only that call, and a GPU error only loses its frame.
+If the shell can't start, like when a Wayland protocol it needs is missing, it panics with `expect("failed to <verb> <thing>")`. A shell that can't start should say why and stop. Once it's running, failures don't take it down. A D-Bus call that fails returns `Value::Nothing`, a bus connection that zbus stops reading is opened again with the names it owned, and its signal and method streams move to the new one, a Service whose `listen` panics restarts, a worker job that panics loses only that call, and a GPU error only loses its frame.
 
 Set `AMANE_FRAMES=1` to print one line per frame. It shows the time since that window's last frame, how long the view, drawing and GPU steps took, and which Service woke the window.
 

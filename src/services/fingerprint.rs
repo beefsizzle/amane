@@ -187,7 +187,7 @@ fn give_back(claim: &Claim) {
 }
 
 fn system() -> zbus::Result<&'static Connection> {
-    Bus::system().connection.ok_or(zbus::Error::Unsupported)
+    Bus::system().connection().ok_or(zbus::Error::Unsupported)
 }
 
 fn call(path: &str, interface: &str, method: &str) -> zbus::Result<zbus::message::Message> {

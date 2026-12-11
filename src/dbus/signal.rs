@@ -1,10 +1,10 @@
 use zbus::MatchRule;
-use zbus::blocking::MessageIterator;
 use zbus::match_rule::Builder;
 use zbus::message::Type;
 
 use crate::Value;
 
+use super::bus::Stream;
 use super::{Bus, convert};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -19,7 +19,11 @@ pub struct Signal {
 
 // empty when the bus could not be reached
 pub struct Signals {
-    messages: Option<MessageIterator>,
+    bus: Bus,
+
+    rule: MatchRule<'static>,
+
+    stream: Stream,
 }
 
 impl Signal {
@@ -53,11 +57,13 @@ impl Bus {
     }
 
     fn watch(&self, rule: MatchRule<'_>) -> Signals {
-        let messages = self
-            .connection
-            .and_then(|connection| MessageIterator::for_match_rule(rule, connection, None).ok());
+        let rule = rule.into_owned();
 
-        Signals { messages }
+        Signals {
+            bus: *self,
+            stream: self.subscribe(&rule),
+            rule,
+        }
     }
 }
 
@@ -74,25 +80,18 @@ impl Iterator for Signals {
     type Item = Signal;
 
     fn next(&mut self) -> Option<Signal> {
-        loop {
-            // a message that fails to read is skipped, the next one may be fine
-            let Ok(message) = self.messages.as_mut()?.next()? else {
-                continue;
-            };
+        let (_, message) = self.bus.next_message(&self.rule, &mut self.stream)?;
 
-            let header = message.header();
+        let header = message.header();
 
-            let sender = header.sender().map(|name| name.to_string());
-            let path = header.path().map(|path| path.to_string());
+        let sender = header.sender().map(|name| name.to_string());
+        let path = header.path().map(|path| path.to_string());
 
-            let signal = Signal {
-                sender: sender.unwrap_or_default(),
-                path: path.unwrap_or_default(),
+        Some(Signal {
+            sender: sender.unwrap_or_default(),
+            path: path.unwrap_or_default(),
 
-                arguments: convert::arguments(&message),
-            };
-
-            return Some(signal);
-        }
+            arguments: convert::arguments(&message),
+        })
     }
 }

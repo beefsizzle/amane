@@ -1,7 +1,8 @@
-use zbus::blocking::{Connection, MessageIterator};
+use zbus::blocking::Connection;
 use zbus::message::Type;
 use zbus::{MatchRule, Message};
 
+use super::bus::Stream;
 use super::{Argument, Bus, Value, convert};
 
 // a call another program made to amane, waiting for its answer
@@ -19,9 +20,11 @@ pub struct Method {
 
 // empty when the bus could not be reached
 pub struct Methods {
-    connection: Option<&'static Connection>,
+    bus: Bus,
 
-    messages: Option<MessageIterator>,
+    rule: MatchRule<'static>,
+
+    stream: Stream,
 }
 
 impl Method {
@@ -82,15 +85,13 @@ impl Bus {
             .expect("failed to watch method calls: bad path")
             .interface(interface)
             .expect("failed to watch method calls: bad interface name")
-            .build();
-
-        let messages = self
-            .connection
-            .and_then(|connection| MessageIterator::for_match_rule(rule, connection, None).ok());
+            .build()
+            .into_owned();
 
         Methods {
-            connection: self.connection,
-            messages,
+            bus: *self,
+            stream: self.subscribe(&rule),
+            rule,
         }
     }
 }
@@ -99,34 +100,21 @@ impl Iterator for Methods {
     type Item = Method;
 
     fn next(&mut self) -> Option<Method> {
-        loop {
-            // nothing to wait on without a bus
-            let (Some(connection), Some(messages)) = (self.connection, self.messages.as_mut())
-            else {
-                return None;
-            };
+        let (connection, message) = self.bus.next_message(&self.rule, &mut self.stream)?;
 
-            // a message that fails to read is skipped, the next one may be fine
-            let Ok(message) = messages.next()? else {
-                continue;
-            };
+        let header = message.header();
 
-            let header = message.header();
+        let name = header.member().map(|name| name.to_string());
+        let sender = header.sender().map(|sender| sender.to_string());
 
-            let name = header.member().map(|name| name.to_string());
-            let sender = header.sender().map(|sender| sender.to_string());
+        Some(Method {
+            connection,
 
-            let method = Method {
-                connection,
+            name: name.unwrap_or_default(),
+            sender: sender.unwrap_or_default(),
+            arguments: convert::arguments(&message),
 
-                name: name.unwrap_or_default(),
-                sender: sender.unwrap_or_default(),
-                arguments: convert::arguments(&message),
-
-                message,
-            };
-
-            return Some(method);
-        }
+            message,
+        })
     }
 }
