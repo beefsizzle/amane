@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
+use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay_client_toolkit::{registry::SimpleGlobal, shm::raw::RawPool};
 use wayland_client::protocol::{wl_buffer::WlBuffer, wl_shm};
 
@@ -15,6 +16,14 @@ pub struct PictureBuffer {
     buffer: WlBuffer,
     width: u32,
     height: u32,
+}
+
+// the picture a window shows, and the size it was cut for
+pub struct ShownPicture {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    picture: Rc<PictureBuffer>,
 }
 
 impl Drop for PictureBuffer {
@@ -46,6 +55,27 @@ impl OpenWindow {
             return false;
         };
 
+        // the compositor has the picture already, and only a new size changes what it shows
+        if let Some(shown) = &mut self.picture
+            && shown.path == path
+        {
+            if (shown.width, shown.height) != (self.width, self.height) {
+                crop(
+                    &fractional.viewport,
+                    self.width,
+                    self.height,
+                    &shown.picture,
+                );
+
+                (shown.width, shown.height) = (self.width, self.height);
+            }
+
+            // the input area the frame set takes effect with a commit
+            self.role.wl_surface().commit();
+
+            return true;
+        }
+
         let picture = match cached(path) {
             Some(picture) => picture,
             None => {
@@ -72,23 +102,7 @@ impl OpenWindow {
             }
         };
 
-        // the part of the picture that covers the window, cut evenly off the longer side
-        let (width, height) = (self.width as f64, self.height as f64);
-        let (picture_width, picture_height) = (f64::from(picture.width), f64::from(picture.height));
-
-        let scale = (width / picture_width).max(height / picture_height);
-        let (source_width, source_height) = (width / scale, height / scale);
-
-        fractional.viewport.set_source(
-            (picture_width - source_width) / 2.0,
-            (picture_height - source_height) / 2.0,
-            source_width,
-            source_height,
-        );
-
-        fractional
-            .viewport
-            .set_destination(self.width as i32, self.height as i32);
+        crop(&fractional.viewport, self.width, self.height, &picture);
 
         // the gpu lets go of the window first, see Gpu::hand_over
         self.gpu.hand_over();
@@ -99,8 +113,15 @@ impl OpenWindow {
         surface.damage_buffer(0, 0, picture.width as i32, picture.height as i32);
         surface.commit();
 
+        let shown = ShownPicture {
+            path: path.to_path_buf(),
+            width: self.width,
+            height: self.height,
+            picture,
+        };
+
         // the one shown before goes once the new one is committed, so the window never shows nothing
-        let old = self.picture.replace(picture);
+        let old = self.picture.replace(shown);
 
         drop(old);
 
@@ -108,7 +129,7 @@ impl OpenWindow {
     }
 
     // back to the gpu: the viewport stops cropping, the picture goes after that frame
-    pub fn leave_picture(&mut self) -> Option<Rc<PictureBuffer>> {
+    pub fn leave_picture(&mut self) -> Option<ShownPicture> {
         let old = self.picture.take()?;
 
         if let Some(fractional) = &self.fractional {
@@ -181,4 +202,22 @@ impl OpenWindow {
             height,
         })
     }
+}
+
+// the part of the picture that covers the window, cut evenly off the longer side
+fn crop(viewport: &WpViewport, width: u32, height: u32, picture: &PictureBuffer) {
+    let (window_width, window_height) = (f64::from(width), f64::from(height));
+    let (picture_width, picture_height) = (f64::from(picture.width), f64::from(picture.height));
+
+    let scale = (window_width / picture_width).max(window_height / picture_height);
+    let (source_width, source_height) = (window_width / scale, window_height / scale);
+
+    viewport.set_source(
+        (picture_width - source_width) / 2.0,
+        (picture_height - source_height) / 2.0,
+        source_width,
+        source_height,
+    );
+
+    viewport.set_destination(width as i32, height as i32);
 }

@@ -23,7 +23,7 @@ use super::layer_surface::LayerSurface;
 use super::{
     WaylandState,
     layer::{self, Settings},
-    picture::PictureBuffer,
+    picture::ShownPicture,
     scale::Fractional,
     solid::SolidBuffer,
 };
@@ -73,7 +73,7 @@ pub struct OpenWindow {
     pub solid: Option<SolidBuffer>,
 
     // the picture a picture window last showed, see LayerWindow::picture
-    pub picture: Option<std::rc::Rc<PictureBuffer>>,
+    pub picture: Option<ShownPicture>,
 
     pub role: Role,
 
