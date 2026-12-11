@@ -1,3 +1,4 @@
+use std::io::{self, IsTerminal};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
@@ -29,14 +30,21 @@ pub fn run() -> ExitCode {
     amane::limit_vulkan_drivers(&mut command);
 
     /*
-     * its own process group keeps ctrl+c and closing the terminal
-     * away from the shell, and a closed terminal would make prints fail
+     * its own process group keeps ctrl+c and closing the terminal away from the
+     * shell, and a closed terminal would make prints fail. a log isn't closed, like
+     * the journal when the compositor starts amane, so it keeps what the shell says
      */
+    let errors = if io::stderr().is_terminal() {
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    };
+
     let started = command
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(errors)
         .spawn();
 
     if let Err(error) = started {
