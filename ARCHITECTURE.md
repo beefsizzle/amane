@@ -188,7 +188,7 @@ src/
 │   ├── output.rs      monitors coming and going
 │   ├── normal.rs      xdg windows
 │   ├── solid.rs       solid windows: one pixel the compositor stretches
-│   ├── picture.rs     picture windows: one shared-memory buffer per file
+│   ├── picture.rs     picture windows: one shared-memory buffer per file, until the compositor has it
 │   ├── lock.rs        the session lock surfaces
 │   ├── scale.rs       fractional scale
 │   ├── socket.rs      the IPC socket source

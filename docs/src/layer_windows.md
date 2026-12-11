@@ -156,7 +156,7 @@ A picture works the same way, which suits a wallpaper:
 .picture("/home/me/wallpaper.jpg")
 ```
 
-The window shows a PNG, JPEG or SVG covering it, like `Image::cover`. It's decoded once into shared memory, and every window showing the same file uses that one buffer, so a wallpaper on two monitors is in memory once. The children are drawn while the file is still decoding, and on a compositor without viewports.
+The window shows a PNG, JPEG or SVG covering it, like `Image::cover`. It's decoded into shared memory, which windows showing the same file at the same time share. The compositor keeps its own copy, so the shared memory is let go once the compositor has it, and a window that shows the file later, like on a monitor plugged in afterwards, decodes it again. The children are drawn while the file is still decoding, and on a compositor without viewports.
 
 ## Terms
 

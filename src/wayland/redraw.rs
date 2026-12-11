@@ -6,19 +6,21 @@ use crate::frame;
 use crate::graphics::Renderer;
 use crate::timing::{self, Timing};
 
-use super::surface::OpenWindow;
+use super::{picture, surface::OpenWindow};
 
 impl OpenWindow {
     // one frame: run the view, send its settings, draw it and show it
     pub fn redraw(&mut self) {
         let started = Instant::now();
 
-        let (content, reads) = frame::run_view(
-            || self.view.run(),
-            self.width,
-            self.height,
-            self.scale_factor,
-        );
+        let (content, reads) = picture::while_showing(self.picture.as_ref(), || {
+            frame::run_view(
+                || self.view.run(),
+                self.width,
+                self.height,
+                self.scale_factor,
+            )
+        });
 
         // a later change to one of these services draws this window again
         self.reads = reads;

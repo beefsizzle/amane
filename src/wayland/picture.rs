@@ -1,22 +1,32 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay_client_toolkit::{registry::SimpleGlobal, shm::raw::RawPool};
-use wayland_client::protocol::{wl_buffer::WlBuffer, wl_shm};
+use wayland_client::protocol::wl_buffer::{self, WlBuffer};
+use wayland_client::protocol::wl_shm;
+use wayland_client::{Connection, Dispatch, QueueHandle};
 
 use crate::graphics::image::{self, Bitmap};
 
-use super::surface::OpenWindow;
+use super::{WaylandState, surface::OpenWindow};
 
-// pictures the compositor draws from one shared-memory buffer per file
+/*
+ * pictures the compositor draws from one shared-memory buffer per file. the
+ * compositor copies it, so the buffer goes once every commit of it is released,
+ * and with it the compositor's mapping of the memory
+ */
 pub struct PictureBuffer {
-    buffer: WlBuffer,
+    buffer: RefCell<Option<WlBuffer>>,
     width: u32,
     height: u32,
+    unreleased: Cell<u32>,
 }
+
+// tells the release of a picture's buffer from a solid one's, which is kept
+pub struct Released;
 
 // the picture a window shows, and the size it was cut for
 pub struct ShownPicture {
@@ -26,24 +36,55 @@ pub struct ShownPicture {
     picture: Rc<PictureBuffer>,
 }
 
-impl Drop for PictureBuffer {
-    fn drop(&mut self) {
-        self.buffer.destroy();
+impl PictureBuffer {
+    fn let_go(&self) {
+        if let Some(buffer) = self.buffer.take() {
+            buffer.destroy();
+        }
     }
 }
 
-// every window draws on the main thread. a buffer goes once no window holds it
+impl Drop for PictureBuffer {
+    fn drop(&mut self) {
+        self.let_go();
+    }
+}
+
+// every window draws on the main thread. a buffer goes once released or once no window holds it
 thread_local! {
     static PICTURES: RefCell<HashMap<PathBuf, Weak<PictureBuffer>>> = RefCell::new(HashMap::new());
+
+    // the file the window running its view shows, see while_showing
+    static SHOWING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
+// a buffer for the file that another window can attach too
 fn cached(path: &Path) -> Option<Rc<PictureBuffer>> {
-    PICTURES.with(|pictures| pictures.borrow().get(path).and_then(Weak::upgrade))
+    PICTURES.with(|pictures| {
+        pictures
+            .borrow()
+            .get(path)
+            .and_then(Weak::upgrade)
+            .filter(|picture| picture.buffer.borrow().is_some())
+    })
 }
 
-// called from the view: starts decoding unless a window already shows the file
+// a window that shows its file already keeps it after the buffer is gone, so its view doesn't decode it again
+pub(crate) fn while_showing<T>(shown: Option<&ShownPicture>, view: impl FnOnce() -> T) -> T {
+    SHOWING.set(shown.map(|shown| shown.path.clone()));
+
+    let result = view();
+
+    SHOWING.set(None);
+
+    result
+}
+
+// called from the view: starts decoding unless this window shows the file or another's buffer is still there
 pub(crate) fn want(path: &Path) {
-    if cached(path).is_none() {
+    let shown = SHOWING.with_borrow(|showing| showing.as_deref() == Some(path));
+
+    if !shown && cached(path).is_none() {
         let _ = image::load(path, None, 0);
     }
 }
@@ -102,6 +143,10 @@ impl OpenWindow {
             }
         };
 
+        let Some(buffer) = picture.buffer.borrow().clone() else {
+            return false;
+        };
+
         crop(&fractional.viewport, self.width, self.height, &picture);
 
         // the gpu lets go of the window first, see Gpu::hand_over
@@ -109,9 +154,11 @@ impl OpenWindow {
 
         let surface = self.role.wl_surface();
 
-        surface.attach(Some(&picture.buffer), 0, 0);
+        surface.attach(Some(&buffer), 0, 0);
         surface.damage_buffer(0, 0, picture.width as i32, picture.height as i32);
         surface.commit();
+
+        picture.unreleased.set(picture.unreleased.get() + 1);
 
         let shown = ShownPicture {
             path: path.to_path_buf(),
@@ -185,21 +232,22 @@ impl OpenWindow {
             }
         }
 
-        // the buffer outlives its pool, the compositor keeps the memory
+        // the buffer outlives its pool, the compositor keeps the memory until the buffer goes
         let buffer = pool.create_buffer(
             0,
             i32::try_from(width).ok()?,
             i32::try_from(height).ok()?,
             i32::try_from(stride).ok()?,
             wl_shm::Format::Argb8888,
-            (),
+            Released,
             &self.qh,
         );
 
         Some(PictureBuffer {
-            buffer,
+            buffer: RefCell::new(Some(buffer)),
             width,
             height,
+            unreleased: Cell::new(0),
         })
     }
 }
@@ -220,4 +268,39 @@ fn crop(viewport: &WpViewport, width: u32, height: u32, picture: &PictureBuffer)
     );
 
     viewport.set_destination(width as i32, height as i32);
+}
+
+// each commit counts, so a buffer two windows show goes once both are released
+impl Dispatch<WlBuffer, Released> for WaylandState {
+    fn event(
+        state: &mut Self,
+        buffer: &WlBuffer,
+        event: wl_buffer::Event,
+        _: &Released,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if !matches!(event, wl_buffer::Event::Release) {
+            return;
+        }
+
+        let picture = state.windows.iter().find_map(|window| {
+            let shown = window.picture.as_ref()?;
+
+            (shown.picture.buffer.borrow().as_ref() == Some(buffer))
+                .then(|| Rc::clone(&shown.picture))
+        });
+
+        let Some(picture) = picture else {
+            return;
+        };
+
+        let unreleased = picture.unreleased.get().saturating_sub(1);
+
+        picture.unreleased.set(unreleased);
+
+        if unreleased == 0 {
+            picture.let_go();
+        }
+    }
 }
