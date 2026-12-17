@@ -1,3 +1,5 @@
+use std::thread;
+
 use zbus::blocking::Connection;
 use zbus::message::Type;
 use zbus::{MatchRule, Message};
@@ -93,6 +95,41 @@ impl Bus {
             stream: self.subscribe(&rule),
             rule,
         }
+    }
+
+    /*
+     * the calls asking what the object on this path has, answered with
+     * describe() once the name is owned. programs that ask before they use an
+     * object, like Qt's, otherwise wait for the bus to give up: 25 seconds
+     */
+    pub fn introspection(&self, path: &str) -> Methods {
+        self.methods(path, INTROSPECTABLE)
+    }
+}
+
+const INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";
+
+const DOCTYPE: &str = "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">";
+
+impl Methods {
+    // answers each Introspect, on a thread of its own, with the object's <interface> elements
+    pub fn describe(self, interfaces: &'static str) {
+        thread::spawn(move || {
+            for method in self {
+                if method.name() != "Introspect" {
+                    method
+                        .reply_error("org.freedesktop.DBus.Error.UnknownMethod", "no such method");
+
+                    continue;
+                }
+
+                let description = format!(
+                    "{DOCTYPE}\n<node>\n  <interface name=\"{INTROSPECTABLE}\">\n    <method name=\"Introspect\">\n      <arg name=\"xml_data\" type=\"s\" direction=\"out\"/>\n    </method>\n  </interface>\n{interfaces}</node>\n"
+                );
+
+                method.reply(&[Argument::from(description)]);
+            }
+        });
     }
 }
 

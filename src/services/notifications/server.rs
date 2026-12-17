@@ -10,6 +10,42 @@ const PATH: &str = "/org/freedesktop/Notifications";
 
 const INTERFACE: &str = "org.freedesktop.Notifications";
 
+// what the server has, for programs that ask
+const DESCRIPTION: &str = r#"  <interface name="org.freedesktop.Notifications">
+    <method name="Notify">
+      <arg name="app_name" type="s" direction="in"/>
+      <arg name="replaces_id" type="u" direction="in"/>
+      <arg name="app_icon" type="s" direction="in"/>
+      <arg name="summary" type="s" direction="in"/>
+      <arg name="body" type="s" direction="in"/>
+      <arg name="actions" type="as" direction="in"/>
+      <arg name="hints" type="a{sv}" direction="in"/>
+      <arg name="expire_timeout" type="i" direction="in"/>
+      <arg name="id" type="u" direction="out"/>
+    </method>
+    <method name="CloseNotification">
+      <arg name="id" type="u" direction="in"/>
+    </method>
+    <method name="GetCapabilities">
+      <arg name="capabilities" type="as" direction="out"/>
+    </method>
+    <method name="GetServerInformation">
+      <arg name="name" type="s" direction="out"/>
+      <arg name="vendor" type="s" direction="out"/>
+      <arg name="version" type="s" direction="out"/>
+      <arg name="spec_version" type="s" direction="out"/>
+    </method>
+    <signal name="NotificationClosed">
+      <arg name="id" type="u"/>
+      <arg name="reason" type="u"/>
+    </signal>
+    <signal name="ActionInvoked">
+      <arg name="id" type="u"/>
+      <arg name="action_key" type="s"/>
+    </signal>
+  </interface>
+"#;
+
 // the key of what clicking the notification itself does
 pub const DEFAULT_ACTION: &str = "default";
 
@@ -18,10 +54,13 @@ pub fn run() {
 
     // watched before owning the name, so no early call is missed
     let methods = bus.methods(PATH, INTERFACE);
+    let introspection = bus.introspection(PATH);
 
     if !bus.own(NAME) {
         return;
     }
+
+    introspection.describe(DESCRIPTION);
 
     Notifications::write().running = true;
 

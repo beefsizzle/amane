@@ -33,6 +33,39 @@ const SIGNALS: [(&str, bool); 4] = [
     ("NewTitle", false),
 ];
 
+// what the watcher has, for programs that ask
+const DESCRIPTION: &str = r#"  <interface name="org.kde.StatusNotifierWatcher">
+    <method name="RegisterStatusNotifierItem">
+      <arg name="service" type="s" direction="in"/>
+    </method>
+    <method name="RegisterStatusNotifierHost">
+      <arg name="service" type="s" direction="in"/>
+    </method>
+    <property name="RegisteredStatusNotifierItems" type="as" access="read"/>
+    <property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
+    <property name="ProtocolVersion" type="i" access="read"/>
+    <signal name="StatusNotifierItemRegistered">
+      <arg type="s"/>
+    </signal>
+    <signal name="StatusNotifierItemUnregistered">
+      <arg type="s"/>
+    </signal>
+    <signal name="StatusNotifierHostRegistered"/>
+    <signal name="StatusNotifierHostUnregistered"/>
+  </interface>
+  <interface name="org.freedesktop.DBus.Properties">
+    <method name="Get">
+      <arg name="interface_name" type="s" direction="in"/>
+      <arg name="property_name" type="s" direction="in"/>
+      <arg name="value" type="v" direction="out"/>
+    </method>
+    <method name="GetAll">
+      <arg name="interface_name" type="s" direction="in"/>
+      <arg name="properties" type="a{sv}" direction="out"/>
+    </method>
+  </interface>
+"#;
+
 const WATCHER_PROPERTIES: [&str; 3] = [
     "IsStatusNotifierHostRegistered",
     "ProtocolVersion",
@@ -79,10 +112,14 @@ pub fn run() {
     // watched before owning the name, so no early call is missed
     let registrations = bus.methods(PATH, NAME);
     let property_calls = bus.methods(PATH, PROPERTIES);
+    let introspection = bus.introspection(PATH);
 
     if !bus.own(NAME) {
         return;
     }
+
+    // Qt reads this before anything else, and shows no icon without it
+    introspection.describe(DESCRIPTION);
 
     Tray::write().running = true;
 
