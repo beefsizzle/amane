@@ -1,9 +1,13 @@
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use async_io::Timer;
+use futures_lite::FutureExt;
 use zbus::blocking::Connection;
+use zbus::message::Message;
 use zbus::zvariant::OwnedObjectPath;
 
 use super::lock::Lock;
@@ -52,6 +56,7 @@ struct Claim {
     device: String,
 }
 
+// the main thread takes this to unlock, so it's never held across a call to fprintd
 static CLAIMED: Mutex<Option<Claim>> = Mutex::new(None);
 
 // rejected fingers in this lock, changed only while holding CLAIMED
@@ -63,6 +68,9 @@ static WATCHING: Once = Once::new();
 
 // how long a busy or broken reader waits before another try
 const RETRY_AFTER: Duration = Duration::from_secs(3);
+
+// how long fprintd gets to answer a call, it hangs when the reader does
+const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
 // how long "not recognised" or "try again" stays up
 const MESSAGE_FOR: Duration = Duration::from_secs(2);
@@ -170,7 +178,9 @@ fn restart() {
     thread::spawn(move || {
         let _working = lock(&WORKING);
 
-        if let Some(claim) = lock(&CLAIMED).take() {
+        let claim = lock(&CLAIMED).take();
+
+        if let Some(claim) = claim {
             give_back(&claim);
         }
 
@@ -190,17 +200,27 @@ fn system() -> zbus::Result<&'static Connection> {
     Bus::system().connection().ok_or(zbus::Error::Unsupported)
 }
 
-fn call(path: &str, interface: &str, method: &str) -> zbus::Result<zbus::message::Message> {
-    system()?.call_method(Some(NAME), path, Some(interface), method, &())
+fn call(path: &str, interface: &str, method: &str) -> zbus::Result<Message> {
+    let connection = system()?.inner();
+
+    in_time(connection.call_method(Some(NAME), path, Some(interface), method, &()))
 }
 
-fn call_with(
-    path: &str,
-    interface: &str,
-    method: &str,
-    argument: &str,
-) -> zbus::Result<zbus::message::Message> {
-    system()?.call_method(Some(NAME), path, Some(interface), method, &(argument,))
+fn call_with(path: &str, interface: &str, method: &str, argument: &str) -> zbus::Result<Message> {
+    let connection = system()?.inner();
+
+    in_time(connection.call_method(Some(NAME), path, Some(interface), method, &(argument,)))
+}
+
+// zbus waits forever, and a timeout of its own would be for every service on the connection
+fn in_time(call: impl Future<Output = zbus::Result<Message>>) -> zbus::Result<Message> {
+    let late = async {
+        Timer::after(ANSWER_WITHIN).await;
+
+        Err(io::Error::from(io::ErrorKind::TimedOut).into())
+    };
+
+    async_io::block_on(call.or(late))
 }
 
 // the reader, or None without fprintd, a reader or an enrolled finger
@@ -246,7 +266,12 @@ fn claim(round: u64) -> zbus::Result<bool> {
         return Ok(false);
     };
 
-    call_with(&device, DEVICE, "Claim", "")?;
+    if let Err(error) = call_with(&device, DEVICE, "Claim", "") {
+        // one that only came too late would keep the reader from every later try
+        let _ = call(&device, DEVICE, "Release");
+
+        return Err(error);
+    }
 
     {
         let mut claimed = lock(&CLAIMED);
@@ -268,7 +293,9 @@ fn claim(round: u64) -> zbus::Result<bool> {
     }
 
     if let Err(error) = call_with(&device, DEVICE, "VerifyStart", "any") {
-        if let Some(claim) = lock(&CLAIMED).take() {
+        let claim = lock(&CLAIMED).take();
+
+        if let Some(claim) = claim {
             give_back(&claim);
         }
 

@@ -28,6 +28,9 @@ zbus = "5.19.0"
 # not used directly: zbus runs its threads on it, and 1.7.0 never lets an idle one go (smol-rs/blocking's exit check
 # wants both too many threads and no work), so two of them would wake twice a second each for good
 blocking = "=1.6.2"
+# a timeout for single calls on the shared bus connection, zbus already brings both
+async-io = "2.6"
+futures-lite = "2.6"
 libpulse-binding = "2.30"
 # turns svg icons into pixels once, so they draw like any other image
 resvg = { version = "0.48.1", default-features = false }
