@@ -2,7 +2,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use futures_lite::FutureExt;
@@ -66,8 +66,17 @@ static WORKING: Mutex<()> = Mutex::new(());
 
 static WATCHING: Once = Once::new();
 
+static FAILED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static COOL_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
 // how long a busy or broken reader waits before another try
 const RETRY_AFTER: Duration = Duration::from_secs(3);
+
+// a second error this soon after the first isn't a passing one
+const AGAIN_WITHIN: Duration = Duration::from_secs(10);
+
+// a little longer than libfprint keeps an overheated reader from starting
+const COOL_FOR: Duration = Duration::from_secs(210);
 
 // how long fprintd gets to answer a call, it hangs when the reader does
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
@@ -95,9 +104,17 @@ fn spent() -> bool {
     MISSES.load(Ordering::SeqCst) >= MAX_MISSES
 }
 
+fn cooling() -> bool {
+    lock(&COOL_UNTIL).is_some_and(|until| Instant::now() < until)
+}
+
+fn wanted(round: u64) -> bool {
+    current(round) && !spent() && !cooling()
+}
+
 // claims the reader for a new lock, unless fingerprints are off
 pub(super) fn begin() {
-    let round = ROUND.fetch_add(1, Ordering::SeqCst) + 1;
+    ROUND.fetch_add(1, Ordering::SeqCst);
 
     MISSES.store(0, Ordering::SeqCst);
 
@@ -109,11 +126,17 @@ pub(super) fn begin() {
 
     watch();
 
-    // fprintd may have to start first, which mustn't hold up the lock
+    listen(0);
+}
+
+// listens for the lock that's on, unless it already does. fprintd may have to start first, so it's on a thread
+fn listen(missing: u32) {
     thread::spawn(move || {
         let _working = lock(&WORKING);
 
-        keep_trying(round, 0);
+        if lock(&CLAIMED).is_none() {
+            keep_trying(ROUND.load(Ordering::SeqCst), missing);
+        }
     });
 }
 
@@ -137,14 +160,14 @@ pub(super) fn end() {
  * a missing one only `missing` more times. call it holding WORKING
  */
 fn keep_trying(round: u64, mut missing: u32) {
-    while current(round) && !spent() {
+    while wanted(round) {
         match claim(round) {
             Ok(true) => {
-                if !spent() {
+                if lock(&CLAIMED).is_some() {
                     Lock::fingerprint_changed(round, Fingerprint::Listening);
-                }
 
-                return;
+                    return;
+                }
             }
             Ok(false) if missing == 0 => {
                 Lock::fingerprint_changed(round, Fingerprint::Unavailable);
@@ -165,6 +188,14 @@ fn keep_trying(round: u64, mut missing: u32) {
             }
         }
     }
+
+    show_waiting(round);
+}
+
+fn show_waiting(round: u64) {
+    if !spent() {
+        Lock::fingerprint_changed(round, Fingerprint::Unavailable);
+    }
 }
 
 // claims the reader again after a reader error, a wake from sleep, or fprintd starting over
@@ -178,17 +209,59 @@ fn restart() {
     thread::spawn(move || {
         let _working = lock(&WORKING);
 
-        let claim = lock(&CLAIMED).take();
-
-        if let Some(claim) = claim {
-            give_back(&claim);
-        }
+        let_go();
 
         // a USB reader can take a while to come back from sleep
         thread::sleep(Duration::from_millis(500));
 
         keep_trying(round, 10);
     });
+}
+
+// gives the reader back until it has cooled, then listens again for whichever lock is on
+fn cool() {
+    let until = Instant::now() + COOL_FOR;
+
+    *lock(&COOL_UNTIL) = Some(until);
+
+    thread::spawn(move || {
+        {
+            let _working = lock(&WORKING);
+
+            // a wake from sleep called it off
+            if !cooling() {
+                return;
+            }
+
+            let_go();
+
+            show_waiting(ROUND.load(Ordering::SeqCst));
+        }
+
+        thread::sleep(until.saturating_duration_since(Instant::now()));
+
+        // called off, or a later error started the wait over
+        if *lock(&COOL_UNTIL) == Some(until) {
+            listen(10);
+        }
+    });
+}
+
+fn failed_again() -> bool {
+    let now = Instant::now();
+
+    lock(&FAILED_AT)
+        .replace(now)
+        .is_some_and(|last| now.duration_since(last) < AGAIN_WITHIN)
+}
+
+// call it holding WORKING
+fn let_go() {
+    let claim = lock(&CLAIMED).take();
+
+    if let Some(claim) = claim {
+        give_back(&claim);
+    }
 }
 
 fn give_back(claim: &Claim) {
@@ -277,7 +350,7 @@ fn claim(round: u64) -> zbus::Result<bool> {
         let mut claimed = lock(&CLAIMED);
 
         // the lock ended, or used up its tries, while this was on its way
-        if !current(round) || spent() {
+        if !wanted(round) {
             drop(claimed);
 
             let _ = call(&device, DEVICE, "Release");
@@ -293,11 +366,7 @@ fn claim(round: u64) -> zbus::Result<bool> {
     }
 
     if let Err(error) = call_with(&device, DEVICE, "VerifyStart", "any") {
-        let claim = lock(&CLAIMED).take();
-
-        if let Some(claim) = claim {
-            give_back(&claim);
-        }
+        let_go();
 
         return Err(error);
     }
@@ -334,7 +403,7 @@ fn watch() {
                     let going_to_sleep = signal.arguments().first().is_some_and(crate::Value::bool);
 
                     if !going_to_sleep {
-                        restart();
+                        woke();
                     }
                 }
 
@@ -352,6 +421,14 @@ fn watch() {
             }
         });
     });
+}
+
+// errors from before the sleep say nothing about the reader now
+fn woke() {
+    *lock(&FAILED_AT) = None;
+    *lock(&COOL_UNTIL) = None;
+
+    restart();
 }
 
 // NameOwnerChanged(name, old owner, new owner), from the bus itself
@@ -451,11 +528,15 @@ fn verified(signal: &Signal) {
             thread::spawn(move || settle(round, Fingerprint::Retry));
         }
 
-        // the reader went away or broke, it's tried again
+        // the reader went away or broke, it's tried again at once and then only after it has cooled
         _ => {
             Lock::fingerprint_changed(round, Fingerprint::Unavailable);
 
-            restart();
+            if failed_again() {
+                cool();
+            } else {
+                restart();
+            }
         }
     }
 }
