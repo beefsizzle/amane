@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::fingerprint::{self, Fingerprint};
 use super::pam::{self, Session};
 use crate::changes;
+use crate::wayland::IdleTimeout;
 use crate::{PamConfig, PamError, PamResult, Service};
 
 // set by Lock::start, taken by the event loop when it wakes
@@ -57,10 +58,14 @@ impl Lock {
 
     /*
      * every lock from now on also unlocks with an enrolled fingerprint, through fprintd, next to the password.
-     * call it once, before the first lock
+     * call it once, before App::run
      */
     pub fn use_fingerprint() {
         fingerprint::enable();
+    }
+
+    pub(crate) fn rest_when_idle() -> Option<IdleTimeout> {
+        fingerprint::rest_when_idle()
     }
 
     // the reader's state for the lock in `round`, dropped if that lock is over

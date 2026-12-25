@@ -115,7 +115,7 @@ Read the `Pam` Service in your lock view to show information, error messages and
 
 ## Fingerprint
 
-Call `Lock::use_fingerprint()` once at startup, and every lock also unlocks with a fingerprint enrolled for you in fprintd (`fprintd-enroll`). The reader listens for the whole lock while the password field keeps working, so nobody has to wait for one to time out before using the other.
+Call `Lock::use_fingerprint()` once at startup, and every lock also unlocks with a fingerprint enrolled for you in fprintd (`fprintd-enroll`). The reader listens while the password field keeps working, so nobody has to wait for one to time out before using the other.
 
 ```rust,ignore
 fn main() {
@@ -134,9 +134,12 @@ fn main() {
 | `Listening` | waiting for a finger |
 | `Retry` | the scan was poor, waiting for another |
 | `NoMatch` | a finger that isn't enrolled, waiting for another |
+| `Resting` | no input for a minute, so the reader is off until the next key press or mouse movement |
 | `TooManyTries` | 5 fingers this lock weren't enrolled, so the reader stops listening until the next lock. The password still works |
 
 Each lock allows 5 fingers that fprintd compares and rejects. After the fifth, the reader is given back and stays off until the screen locks again, even across sleep or fprintd restarting. Poor scans (`Retry`) and claiming the reader again after sleep don't count. A password unlock ends the lock, so the next lock starts with 5 tries again; a wrong password doesn't reset them. The cap is there because each scan of a stranger's finger is another chance for the matcher to accept it by mistake, and some readers' matchers are only good for a few chances.
+
+libfprint, which fprintd uses, stops many readers after 3 minutes of listening so they don't overheat, and won't start them again for about 3 and a half. So the reader only listens while someone is there: it rests after a minute without input, and comes back with the next key press or mouse movement. A lock that starts after a minute without input starts with the reader resting. This needs a compositor with **ext-idle-notify**, and something that holds idle off, like a playing video, keeps the reader listening too.
 
 When the reader reports an error, it's tried again at once. If it fails again within 10 seconds, it's left alone for 3 and a half minutes to cool, then listens again in the same lock. Waking from sleep tries it right away.
 

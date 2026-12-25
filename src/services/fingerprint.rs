@@ -12,6 +12,7 @@ use zbus::zvariant::OwnedObjectPath;
 
 use super::lock::Lock;
 use crate::dbus::{Bus, Signal};
+use crate::wayland::IdleTimeout;
 
 /*
  * unlocking with a fingerprint through fprintd, next to the password. pam_fprintd can't run alongside a password
@@ -37,6 +38,9 @@ pub enum Fingerprint {
     Retry,
 
     NoMatch,
+
+    // given back while there's no input, the next key or mouse movement brings it back
+    Resting,
 
     // given back until the next lock, the password still works
     TooManyTries,
@@ -66,6 +70,9 @@ static WORKING: Mutex<()> = Mutex::new(());
 
 static WATCHING: Once = Once::new();
 
+// set after a minute without input, listening to an empty chair only heats the reader
+static AWAY: AtomicBool = AtomicBool::new(false);
+
 static FAILED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static COOL_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -81,6 +88,9 @@ const COOL_FOR: Duration = Duration::from_secs(210);
 // how long fprintd gets to answer a call, it hangs when the reader does
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
+// how long without input until the reader rests, well under the 3 minutes it can listen
+const REST_AFTER: Duration = Duration::from_secs(60);
+
 // how long "not recognised" or "try again" stays up
 const MESSAGE_FOR: Duration = Duration::from_secs(2);
 
@@ -93,6 +103,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub(super) fn enable() {
     ENABLED.store(true, Ordering::Relaxed);
+}
+
+pub(super) fn rest_when_idle() -> Option<IdleTimeout> {
+    ENABLED.load(Ordering::Relaxed).then_some(IdleTimeout {
+        after: REST_AFTER,
+        idle: rest,
+        resumed: back,
+    })
 }
 
 // whether an answer for `round` still belongs to the lock that's on
@@ -109,7 +127,7 @@ fn cooling() -> bool {
 }
 
 fn wanted(round: u64) -> bool {
-    current(round) && !spent() && !cooling()
+    current(round) && !spent() && !cooling() && !AWAY.load(Ordering::SeqCst)
 }
 
 // claims the reader for a new lock, unless fingerprints are off
@@ -193,8 +211,46 @@ fn keep_trying(round: u64, mut missing: u32) {
 }
 
 fn show_waiting(round: u64) {
-    if !spent() {
-        Lock::fingerprint_changed(round, Fingerprint::Unavailable);
+    if spent() {
+        return;
+    }
+
+    let state = if AWAY.load(Ordering::SeqCst) {
+        Fingerprint::Resting
+    } else {
+        Fingerprint::Unavailable
+    };
+
+    Lock::fingerprint_changed(round, state);
+}
+
+// both run on the event loop, whether or not the session is locked
+fn rest() {
+    AWAY.store(true, Ordering::SeqCst);
+
+    if !ON.load(Ordering::SeqCst) {
+        return;
+    }
+
+    thread::spawn(|| {
+        let _working = lock(&WORKING);
+
+        // input came back while this waited
+        if !AWAY.load(Ordering::SeqCst) {
+            return;
+        }
+
+        let_go();
+
+        show_waiting(ROUND.load(Ordering::SeqCst));
+    });
+}
+
+fn back() {
+    AWAY.store(false, Ordering::SeqCst);
+
+    if ON.load(Ordering::SeqCst) {
+        listen(0);
     }
 }
 
@@ -423,8 +479,10 @@ fn watch() {
     });
 }
 
-// errors from before the sleep say nothing about the reader now
+// someone woke it, and errors from before the sleep say nothing about the reader now
 fn woke() {
+    AWAY.store(false, Ordering::SeqCst);
+
     *lock(&FAILED_AT) = None;
     *lock(&COOL_UNTIL) = None;
 

@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::scale::ScaleFactor;
 use crate::wayland::{IdleTimeout, WaylandApp};
 use crate::window::NamedWindow;
-use crate::{LayerWindow, Monitor, Window};
+use crate::{LayerWindow, Lock, Monitor, Window};
 
 #[derive(Default)]
 pub struct App {
@@ -104,7 +104,7 @@ impl App {
         self
     }
 
-    pub fn run(self) {
+    pub fn run(mut self) {
         let no_windows = self.windows.is_empty() && self.normal_windows.is_empty();
 
         if no_windows && self.per_monitor.is_empty() && self.lock.is_none() {
@@ -116,6 +116,10 @@ impl App {
 
         if let Some(family) = &self.font {
             font::set_default(family);
+        }
+
+        if self.lock.is_some() {
+            self.idle.extend(Lock::rest_when_idle());
         }
 
         // Created first and dropped last, including when backend startup unwinds.
