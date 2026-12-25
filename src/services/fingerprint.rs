@@ -175,15 +175,11 @@ pub(super) fn end() {
     ON.store(false, Ordering::SeqCst);
     ROUND.fetch_add(1, Ordering::SeqCst);
 
-    let Some(claim) = lock(&CLAIMED).take() else {
-        return;
-    };
+    let claim = lock(&CLAIMED).take();
 
-    thread::spawn(move || {
-        let _working = lock(&WORKING);
-
-        give_back(&claim);
-    });
+    if let Some(claim) = claim {
+        give_back_later(claim);
+    }
 }
 
 /*
@@ -278,6 +274,11 @@ fn restart() {
     thread::spawn(move || {
         let _working = lock(&WORKING);
 
+        // a lock that came since claims the reader itself
+        if !current(round) {
+            return;
+        }
+
         // the error may be fprintd going to sleep, which is known by the end of this
         thread::sleep(SETTLE_FOR);
 
@@ -333,6 +334,18 @@ fn let_go() {
     if let Some(claim) = claim {
         give_back(&claim);
     }
+}
+
+// for a claim already taken out of CLAIMED, without waiting for fprintd
+fn give_back_later(claim: Claim) {
+    thread::spawn(move || {
+        let _working = lock(&WORKING);
+
+        // a new lock may have claimed the reader first, and it's the same one to fprintd
+        if lock(&CLAIMED).is_none() {
+            give_back(&claim);
+        }
+    });
 }
 
 fn give_back(claim: &Claim) {
@@ -586,11 +599,7 @@ fn verified(signal: &Signal) {
         "verify-no-match" if let Some(claim) = last => {
             Lock::fingerprint_changed(round, Fingerprint::TooManyTries);
 
-            thread::spawn(move || {
-                let _working = lock(&WORKING);
-
-                give_back(&claim);
-            });
+            give_back_later(claim);
         }
 
         // fprintd stops after an answer, so it's asked to listen again
@@ -600,6 +609,10 @@ fn verified(signal: &Signal) {
             thread::spawn(move || {
                 let listening = {
                     let _working = lock(&WORKING);
+
+                    if !current(round) {
+                        return;
+                    }
 
                     let _ = call(&device, DEVICE, "VerifyStop");
 
