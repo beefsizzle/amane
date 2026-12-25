@@ -1,6 +1,6 @@
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, Once, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, Once, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -73,6 +73,13 @@ static WATCHING: Once = Once::new();
 // set after a minute without input, listening to an empty chair only heats the reader
 static AWAY: AtomicBool = AtomicBool::new(false);
 
+/*
+ * set from the moment the machine goes to sleep until it wakes. fprintd suspends the reader first, and one that's
+ * released while suspended stays open, so every later claim fails until fprintd starts over
+ */
+static ASLEEP: Mutex<bool> = Mutex::new(false);
+static WOKEN: Condvar = Condvar::new();
+
 static FAILED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static COOL_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -87,6 +94,12 @@ const COOL_FOR: Duration = Duration::from_secs(210);
 
 // how long fprintd gets to answer a call, it hangs when the reader does
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+
+// how long after an error or a wake the reader is left alone, a USB one can take a while to come back
+const SETTLE_FOR: Duration = Duration::from_millis(500);
+
+// how long a wake may take, not counting the sleep itself, before it's taken as missed
+const WAKE_WITHIN: Duration = Duration::from_secs(30);
 
 // how long without input until the reader rests, well under the 3 minutes it can listen
 const REST_AFTER: Duration = Duration::from_secs(60);
@@ -265,10 +278,10 @@ fn restart() {
     thread::spawn(move || {
         let _working = lock(&WORKING);
 
-        let_go();
+        // the error may be fprintd going to sleep, which is known by the end of this
+        thread::sleep(SETTLE_FOR);
 
-        // a USB reader can take a while to come back from sleep
-        thread::sleep(Duration::from_millis(500));
+        let_go();
 
         keep_trying(round, 10);
     });
@@ -288,6 +301,8 @@ fn cool() {
             if !cooling() {
                 return;
             }
+
+            thread::sleep(SETTLE_FOR);
 
             let_go();
 
@@ -341,8 +356,30 @@ fn call_with(path: &str, interface: &str, method: &str, argument: &str) -> zbus:
     in_time(connection.call_method(Some(NAME), path, Some(interface), method, &(argument,)))
 }
 
+// never call it on the main thread
+fn wait_awake() {
+    let asleep = lock(&ASLEEP);
+
+    if !*asleep {
+        return;
+    }
+
+    let (mut asleep, _) = WOKEN
+        .wait_timeout_while(asleep, WAKE_WITHIN, |asleep| *asleep)
+        .unwrap_or_else(PoisonError::into_inner);
+
+    // a missed wake holds up one call, not each one after it
+    *asleep = false;
+
+    drop(asleep);
+
+    thread::sleep(SETTLE_FOR);
+}
+
 // zbus waits forever, and a timeout of its own would be for every service on the connection
 fn in_time(call: impl Future<Output = zbus::Result<Message>>) -> zbus::Result<Message> {
+    wait_awake();
+
     let late = async {
         Timer::after(ANSWER_WITHIN).await;
 
@@ -458,6 +495,8 @@ fn watch() {
                 {
                     let going_to_sleep = signal.arguments().first().is_some_and(crate::Value::bool);
 
+                    *lock(&ASLEEP) = going_to_sleep;
+
                     if !going_to_sleep {
                         woke();
                     }
@@ -481,6 +520,8 @@ fn watch() {
 
 // someone woke it, and errors from before the sleep say nothing about the reader now
 fn woke() {
+    WOKEN.notify_all();
+
     AWAY.store(false, Ordering::SeqCst);
 
     *lock(&FAILED_AT) = None;
