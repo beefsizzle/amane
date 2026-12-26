@@ -1,28 +1,35 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay_client_toolkit::{registry::SimpleGlobal, shm::raw::RawPool};
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
-use wayland_client::protocol::wl_shm;
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_client::protocol::{wl_shm, wl_shm_pool::WlShmPool};
+use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
 
 use crate::graphics::image::{self, Bitmap};
 
 use super::{WaylandState, surface::OpenWindow};
 
 /*
- * pictures the compositor draws from one shared-memory buffer per file. the
- * compositor copies it, so the buffer goes once every commit of it is released,
- * and with it the compositor's mapping of the memory
+ * a picture the compositor draws, in shared memory every window showing the file
+ * takes its own buffer from. the compositor copies it, so a buffer goes once it's
+ * released, and the memory and the compositor's mapping of it with the last one
  */
-pub struct PictureBuffer {
-    buffer: RefCell<Option<WlBuffer>>,
-    width: u32,
-    height: u32,
-    unreleased: Cell<u32>,
+struct Pixels {
+    pool: WlShmPool,
+    width: i32,
+    height: i32,
+    stride: i32,
+}
+
+// one window's only, as the release of a buffer several windows show can't be counted on
+struct PictureBuffer {
+    buffer: WlBuffer,
+    _pixels: Rc<Pixels>,
 }
 
 // tells the release of a picture's buffer from a solid one's, which is kept
@@ -33,40 +40,52 @@ pub struct ShownPicture {
     path: PathBuf,
     width: u32,
     height: u32,
-    picture: Rc<PictureBuffer>,
+    picture_size: (i32, i32),
+    buffer: Option<PictureBuffer>,
 }
 
-impl PictureBuffer {
-    fn let_go(&self) {
-        if let Some(buffer) = self.buffer.take() {
-            buffer.destroy();
+impl Pixels {
+    fn buffer(self: &Rc<Self>, qh: &QueueHandle<WaylandState>) -> PictureBuffer {
+        let buffer = self.pool.create_buffer(
+            0,
+            self.width,
+            self.height,
+            self.stride,
+            wl_shm::Format::Argb8888,
+            qh,
+            Released,
+        );
+
+        PictureBuffer {
+            buffer,
+            _pixels: Rc::clone(self),
         }
+    }
+}
+
+impl Drop for Pixels {
+    fn drop(&mut self) {
+        self.pool.destroy();
     }
 }
 
 impl Drop for PictureBuffer {
     fn drop(&mut self) {
-        self.let_go();
+        self.buffer.destroy();
     }
 }
 
-// every window draws on the main thread. a buffer goes once released or once no window holds it
+// every window draws on the main thread. the pixels go once no window has a buffer of them
 thread_local! {
-    static PICTURES: RefCell<HashMap<PathBuf, Weak<PictureBuffer>>> = RefCell::new(HashMap::new());
+    static PICTURES: RefCell<HashMap<PathBuf, Weak<Pixels>>> = RefCell::new(HashMap::new());
 
     // the file the window running its view shows, see while_showing
     static SHOWING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
-// a buffer for the file that another window can attach too
-fn cached(path: &Path) -> Option<Rc<PictureBuffer>> {
-    PICTURES.with(|pictures| {
-        pictures
-            .borrow()
-            .get(path)
-            .and_then(Weak::upgrade)
-            .filter(|picture| picture.buffer.borrow().is_some())
-    })
+// the file's pixels while another window still has a buffer of them
+fn cached(path: &Path) -> Option<Rc<Pixels>> {
+    PICTURES.with_borrow(|pictures| pictures.get(path).and_then(Weak::upgrade))
 }
 
 // a window that shows its file already keeps it after the buffer is gone, so its view doesn't decode it again
@@ -80,7 +99,7 @@ pub(crate) fn while_showing<T>(shown: Option<&ShownPicture>, view: impl FnOnce()
     result
 }
 
-// called from the view: starts decoding unless this window shows the file or another's buffer is still there
+// called from the view: starts decoding unless this window shows the file or its pixels are still there
 pub(crate) fn want(path: &Path) {
     let shown = SHOWING.with_borrow(|showing| showing.as_deref() == Some(path));
 
@@ -105,7 +124,7 @@ impl OpenWindow {
                     &fractional.viewport,
                     self.width,
                     self.height,
-                    &shown.picture,
+                    shown.picture_size,
                 );
 
                 (shown.width, shown.height) = (self.width, self.height);
@@ -117,54 +136,50 @@ impl OpenWindow {
             return true;
         }
 
-        let picture = match cached(path) {
-            Some(picture) => picture,
+        let pixels = match cached(path) {
+            Some(pixels) => pixels,
             None => {
                 let Some(bitmap) = image::load(path, None, 0) else {
                     return false;
                 };
 
-                let Some(picture) = self.make_picture(&bitmap) else {
+                let Some(pixels) = self.make_pixels(&bitmap) else {
                     return false;
                 };
 
-                let picture = Rc::new(picture);
+                let pixels = Rc::new(pixels);
 
-                PICTURES.with(|pictures| {
-                    let mut pictures = pictures.borrow_mut();
-
-                    pictures.retain(|_, picture| picture.strong_count() > 0);
-                    pictures.insert(path.to_path_buf(), Rc::downgrade(&picture));
+                PICTURES.with_borrow_mut(|pictures| {
+                    pictures.retain(|_, pixels| pixels.strong_count() > 0);
+                    pictures.insert(path.to_path_buf(), Rc::downgrade(&pixels));
                 });
 
                 image::forget(&bitmap);
 
-                picture
+                pixels
             }
         };
 
-        let Some(buffer) = picture.buffer.borrow().clone() else {
-            return false;
-        };
+        let picture_size = (pixels.width, pixels.height);
 
-        crop(&fractional.viewport, self.width, self.height, &picture);
+        crop(&fractional.viewport, self.width, self.height, picture_size);
 
         // the gpu lets go of the window first, see Gpu::hand_over
         self.gpu.hand_over();
 
+        let picture = pixels.buffer(&self.qh);
         let surface = self.role.wl_surface();
 
-        surface.attach(Some(&buffer), 0, 0);
-        surface.damage_buffer(0, 0, picture.width as i32, picture.height as i32);
+        surface.attach(Some(&picture.buffer), 0, 0);
+        surface.damage_buffer(0, 0, pixels.width, pixels.height);
         surface.commit();
-
-        picture.unreleased.set(picture.unreleased.get() + 1);
 
         let shown = ShownPicture {
             path: path.to_path_buf(),
             width: self.width,
             height: self.height,
-            picture,
+            picture_size,
+            buffer: Some(picture),
         };
 
         // the one shown before goes once the new one is committed, so the window never shows nothing
@@ -187,7 +202,7 @@ impl OpenWindow {
     }
 
     // the pixels as premultiplied argb in shared memory, the format every compositor reads
-    fn make_picture(&self, bitmap: &Bitmap) -> Option<PictureBuffer> {
+    fn make_pixels(&self, bitmap: &Bitmap) -> Option<Pixels> {
         let (width, height) = (bitmap.width(), bitmap.height());
 
         let stride = width.checked_mul(4)?;
@@ -197,10 +212,10 @@ impl OpenWindow {
 
         let shm = SimpleGlobal::<wl_shm::WlShm, 1>::from_bound(self.shm.clone());
 
-        let mut pool = RawPool::new(size, &shm).ok()?;
+        let mut memory = RawPool::new(size, &shm).ok()?;
 
         // argb8888 lies in memory as little endian, so blue comes first
-        let pixels = pool
+        let pixels = memory
             .mmap()
             .as_chunks_mut::<4>()
             .0
@@ -232,30 +247,24 @@ impl OpenWindow {
             }
         }
 
-        // the buffer outlives its pool, the compositor keeps the memory until the buffer goes
-        let buffer = pool.create_buffer(
-            0,
-            i32::try_from(width).ok()?,
-            i32::try_from(height).ok()?,
-            i32::try_from(stride).ok()?,
-            wl_shm::Format::Argb8888,
-            Released,
-            &self.qh,
-        );
+        // a pool of its own, as sctk's keeps the memory mapped here for as long as it lives
+        let pool = self
+            .shm
+            .create_pool(memory.as_fd(), i32::try_from(size).ok()?, &self.qh, ());
 
-        Some(PictureBuffer {
-            buffer: RefCell::new(Some(buffer)),
-            width,
-            height,
-            unreleased: Cell::new(0),
+        Some(Pixels {
+            pool,
+            width: i32::try_from(width).ok()?,
+            height: i32::try_from(height).ok()?,
+            stride: i32::try_from(stride).ok()?,
         })
     }
 }
 
 // the part of the picture that covers the window, cut evenly off the longer side
-fn crop(viewport: &WpViewport, width: u32, height: u32, picture: &PictureBuffer) {
+fn crop(viewport: &WpViewport, width: u32, height: u32, picture: (i32, i32)) {
     let (window_width, window_height) = (f64::from(width), f64::from(height));
-    let (picture_width, picture_height) = (f64::from(picture.width), f64::from(picture.height));
+    let (picture_width, picture_height) = (f64::from(picture.0), f64::from(picture.1));
 
     let scale = (window_width / picture_width).max(window_height / picture_height);
     let (source_width, source_height) = (window_width / scale, window_height / scale);
@@ -270,7 +279,8 @@ fn crop(viewport: &WpViewport, width: u32, height: u32, picture: &PictureBuffer)
     viewport.set_destination(width as i32, height as i32);
 }
 
-// each commit counts, so a buffer two windows show goes once both are released
+delegate_noop!(WaylandState: WlShmPool);
+
 impl Dispatch<WlBuffer, Released> for WaylandState {
     fn event(
         state: &mut Self,
@@ -284,23 +294,12 @@ impl Dispatch<WlBuffer, Released> for WaylandState {
             return;
         }
 
-        let picture = state.windows.iter().find_map(|window| {
-            let shown = window.picture.as_ref()?;
-
-            (shown.picture.buffer.borrow().as_ref() == Some(buffer))
-                .then(|| Rc::clone(&shown.picture))
-        });
-
-        let Some(picture) = picture else {
-            return;
-        };
-
-        let unreleased = picture.unreleased.get().saturating_sub(1);
-
-        picture.unreleased.set(unreleased);
-
-        if unreleased == 0 {
-            picture.let_go();
+        for shown in state
+            .windows
+            .iter_mut()
+            .filter_map(|window| window.picture.as_mut())
+        {
+            shown.buffer.take_if(|picture| picture.buffer == *buffer);
         }
     }
 }
