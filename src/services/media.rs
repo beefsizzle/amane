@@ -1,14 +1,25 @@
 mod mpris;
 mod player;
 
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::Service;
 use crate::services::worker;
 
 pub use player::MediaPlayer;
 
-#[derive(Default)]
+// players don't announce the position while a track plays, so it is read this often
+const TICK: Duration = Duration::from_secs(1);
+
+// a new track comes as a few signals at once, which are read together
+const SETTLE: Duration = Duration::from_millis(50);
+
+// how long a lost bus is left before the players are watched again
+const REWATCH: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Default, PartialEq)]
 pub struct Media {
     players: Vec<MediaPlayer>,
 
@@ -17,47 +28,68 @@ pub struct Media {
 }
 
 /*
- * polled, because players don't announce
- * the position while a track plays
+ * players announce everything but the position, so the
+ * thread sleeps until one does, unless a track is playing
  */
 impl Service for Media {
     fn new() -> Self {
-        let mut media = Self::default();
-
-        media.update();
-
-        media
+        Self::fetch(None)
     }
 
-    // a paused player reads the same every poll; a playing one moves its position
-    fn update(&mut self) -> bool {
-        let before = self.active().map(|player| player.name.clone());
+    // players are asked outside the lock, so a slow one never holds up a frame
+    fn listen() {
+        let mut changes = mpris::watch();
+        let mut fresh = Self::fetch(None);
 
-        let mut players = Vec::new();
+        let mut fetched = Instant::now();
+        let mut wait = SETTLE;
 
-        for name in mpris::names() {
-            players.push(MediaPlayer::read(&name));
+        loop {
+            if *Self::read() != fresh {
+                *Self::write() = fresh.clone();
+            }
+
+            match next(&changes, fresh.any_playing()) {
+                Ok(()) => {
+                    // a live stream can announce its growing length ten times a second
+                    wait = if fetched.elapsed() < TICK {
+                        TICK.min(wait * 2)
+                    } else {
+                        SETTLE
+                    };
+
+                    thread::sleep(wait);
+
+                    while changes.try_recv().is_ok() {}
+
+                    fresh = Self::fetch(fresh.active_name());
+                    fetched = Instant::now();
+                }
+
+                Err(RecvTimeoutError::Timeout) => fresh.tick(),
+
+                Err(RecvTimeoutError::Disconnected) => {
+                    thread::sleep(REWATCH);
+
+                    changes = mpris::watch();
+                    fresh = Self::fetch(fresh.active_name());
+                }
+            }
         }
-
-        let mut fresh = Self {
-            players,
-            active: None,
-        };
-
-        fresh.active = fresh.choose_active(before.as_deref());
-
-        if fresh.players == self.players && fresh.active == self.active {
-            return false;
-        }
-
-        *self = fresh;
-
-        true
     }
 }
 
+// the next change, or a timeout when a playing track's position is due
+fn next(changes: &Receiver<()>, playing: bool) -> Result<(), RecvTimeoutError> {
+    if playing {
+        return changes.recv_timeout(TICK);
+    }
+
+    changes.recv().map_err(|_| RecvTimeoutError::Disconnected)
+}
+
 impl Media {
-    // every open player, in the same order on every poll
+    // every open player, in the same order every time
     pub fn players(&self) -> &[MediaPlayer] {
         &self.players
     }
@@ -103,6 +135,38 @@ impl Media {
 
     pub fn previous() {
         send_to_active("Previous");
+    }
+
+    // every open player read from scratch, keeping the active one when it can
+    fn fetch(before: Option<&str>) -> Self {
+        let mut media = Self::default();
+
+        for name in mpris::names() {
+            media.players.push(MediaPlayer::read(&name));
+        }
+
+        media.active = media.choose_active(before);
+
+        media
+    }
+
+    // only the playing ones have moved
+    fn tick(&mut self) {
+        for player in &mut self.players {
+            if player.playing {
+                player.refresh();
+            }
+        }
+
+        self.active = self.choose_active(self.active_name());
+    }
+
+    fn any_playing(&self) -> bool {
+        self.players.iter().any(MediaPlayer::playing)
+    }
+
+    fn active_name(&self) -> Option<&str> {
+        self.active().map(|player| player.name.as_str())
     }
 
     // a paused player stays active, so pausing doesn't make the bar jump to another one

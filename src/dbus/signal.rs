@@ -56,6 +56,28 @@ impl Bus {
         self.watch(rule)
     }
 
+    // every signal of one object path, whichever program sends it
+    pub(crate) fn signals_at(&self, path: &str) -> Signals {
+        let rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .path(path)
+            .expect("failed to watch signals: bad path")
+            .build();
+
+        self.watch(rule)
+    }
+
+    // programs taking or giving up a bus name under this one; the bus leaves the other names out
+    pub(crate) fn owners_under(&self, namespace: &str) -> Signals {
+        let rule = rule("org.freedesktop.DBus", "NameOwnerChanged")
+            .sender("org.freedesktop.DBus")
+            .and_then(|rule| rule.arg0ns(namespace))
+            .expect("failed to watch names: bad namespace")
+            .build();
+
+        self.watch(rule)
+    }
+
     fn watch(&self, rule: MatchRule<'_>) -> Signals {
         let rule = rule.into_owned();
 

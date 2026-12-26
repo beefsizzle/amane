@@ -6,7 +6,7 @@ use crate::services::worker;
 use super::mpris;
 
 // one open player, like spotify, mpv or a browser tab
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MediaPlayer {
     // the bus name like org.mpris.MediaPlayer2.spotify, which the controls talk to
     pub(crate) name: String,
@@ -26,22 +26,35 @@ pub struct MediaPlayer {
 
 impl MediaPlayer {
     pub(crate) fn read(name: &str) -> Self {
-        let properties = mpris::properties(name);
-        let metadata = properties.get("Metadata");
-
-        Self {
+        let mut player = Self {
             name: String::from(name),
             identity: mpris::identity(name),
+            ..Self::default()
+        };
 
-            title: String::from(metadata.get("xesam:title").text()),
-            artist: first_artist(metadata.get("xesam:artist")),
-            art_url: String::from(metadata.get("mpris:artUrl").text()),
+        player.refresh();
 
-            playing: properties.get("PlaybackStatus").text() == "Playing",
+        player
+    }
 
-            position: micros(properties.get("Position")),
-            length: micros(metadata.get("mpris:length")),
+    // everything but its names, which never change; a player that just closed keeps what it had
+    pub(crate) fn refresh(&mut self) {
+        let properties = mpris::properties(&self.name);
+
+        if properties == Value::Nothing {
+            return;
         }
+
+        let metadata = properties.get("Metadata");
+
+        self.title = String::from(metadata.get("xesam:title").text());
+        self.artist = first_artist(metadata.get("xesam:artist"));
+        self.art_url = String::from(metadata.get("mpris:artUrl").text());
+
+        self.playing = properties.get("PlaybackStatus").text() == "Playing";
+
+        self.position = micros(properties.get("Position"));
+        self.length = micros(metadata.get("mpris:length"));
     }
 
     pub fn name(&self) -> &str {

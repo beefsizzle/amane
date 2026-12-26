@@ -1,3 +1,7 @@
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+
+use crate::dbus::Signal;
 use crate::{Argument, Bus, Value};
 
 const PATH: &str = "/org/mpris/MediaPlayer2";
@@ -13,7 +17,31 @@ const PREFIX: &str = "org.mpris.MediaPlayer2.";
 // not a player, it mirrors the active one, so it would show that player twice
 const PROXY: &str = "org.mpris.MediaPlayer2.playerctld";
 
-// every player on the bus, sorted so they keep their order between polls
+/*
+ * players opening, closing or changing anything, watched before the
+ * first fetch so none slips past; ends when there is no bus
+ */
+pub fn watch() -> Receiver<()> {
+    let bus = Bus::session();
+    let (sender, changes) = mpsc::channel();
+
+    forward(bus.owners_under(ROOT_INTERFACE), sender.clone());
+    forward(bus.signals_at(PATH), sender);
+
+    changes
+}
+
+fn forward(signals: impl Iterator<Item = Signal> + Send + 'static, sender: Sender<()>) {
+    thread::spawn(move || {
+        for _ in signals {
+            if sender.send(()).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+// every player on the bus, sorted so they keep their order between fetches
 pub fn names() -> Vec<String> {
     let bus = Bus::session();
 

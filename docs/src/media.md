@@ -2,7 +2,7 @@
 
 `Media` shows what's playing and controls playback, in any player that supports MPRIS: Spotify, mpv, Firefox and Chromium tabs, VLC, and most others.
 
-It polls once a second, because players don't announce their position while a track plays.
+Players announce their changes, so nothing polls while the music is paused or no player is open. While a track plays, its position is read once a second, because players don't announce that. A few players, like VLC, also don't announce a jump while paused, so the new position shows once the track plays again.
 
 ## A now-playing widget
 
@@ -74,7 +74,7 @@ To show the cover art, strip the `file://` from `art_url()` and use it as an ima
 
 ## Every player
 
-`players()` lists every open player, in the same order on every poll, and `active()` gives the active one, or `None` when no player is open. Each `MediaPlayer` has the same functions as above, plus `identity()` (its display name, like "Spotify"), `name()` (its D-Bus name), and its own `play_pause()`, `next()`, and `previous()`:
+`players()` lists every open player, always in the same order, and `active()` gives the active one, or `None` when no player is open. Each `MediaPlayer` has the same functions as above, plus `identity()` (its display name, like "Spotify"), `name()` (its D-Bus name), and its own `play_pause()`, `next()`, and `previous()`:
 
 ```rust
 use amane::{App, Column, Full, LayerWindow, Media, MediaPlayer, Parent, Rectangle, Service, Text, Widget};
