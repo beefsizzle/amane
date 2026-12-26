@@ -58,6 +58,7 @@ struct Claim {
     round: u64,
     owner: String, // fprintd's unique name, like :1.83
     device: String,
+    since: Instant,
 }
 
 // the main thread takes this to unlock, so it's never held across a call to fprintd
@@ -270,12 +271,21 @@ fn restart() {
     }
 
     let round = ROUND.load(Ordering::SeqCst);
+    let asked = Instant::now();
 
     thread::spawn(move || {
         let _working = lock(&WORKING);
 
         // a lock that came since claims the reader itself
         if !current(round) {
+            return;
+        }
+
+        // an earlier restart that waited out the sleep has just done this
+        if lock(&CLAIMED)
+            .as_ref()
+            .is_some_and(|claim| claim.since > asked)
+        {
             return;
         }
 
@@ -468,6 +478,7 @@ fn claim(round: u64) -> zbus::Result<bool> {
             round,
             owner,
             device: device.clone(),
+            since: Instant::now(),
         });
     }
 
