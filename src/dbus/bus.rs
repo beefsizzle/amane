@@ -1,6 +1,6 @@
+use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
-use std::thread;
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use zbus::blocking::{Connection, MessageIterator};
@@ -21,7 +21,7 @@ static SYSTEM: Slot = Slot::new("system", Connection::system);
 // the last connection that said why it stopped, as every stream on it hears the same reason
 static REPORTED: AtomicUsize = AtomicUsize::new(0);
 
-// how long a stream waits before following the bus onto a new connection
+// how long a stream waits for a new connection before it tries to open one again
 const FOLLOW_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
@@ -37,6 +37,9 @@ struct Slot {
     // empty until it is first needed, and then the connection, or none without a bus
     current: Mutex<Option<Option<&'static Connection>>>,
 
+    // a new connection was opened after the old one stopped
+    reopened: Condvar,
+
     // asked for again on a new connection
     owned: Mutex<Vec<String>>,
 }
@@ -49,6 +52,7 @@ impl Slot {
             name,
             open,
             current: Mutex::new(None),
+            reopened: Condvar::new(),
             owned: Mutex::new(Vec::new()),
         }
     }
@@ -88,7 +92,20 @@ impl Slot {
 
         *current = Some(Some(fresh));
 
+        self.reopened.notify_all();
+
         Some(fresh)
+    }
+
+    // until there is another connection than the one that ended, or the delay is over
+    fn wait_past(&self, ended: &'static Connection) {
+        let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+
+        let _ = self
+            .reopened
+            .wait_timeout_while(current, FOLLOW_DELAY, |current| {
+                current.flatten().is_some_and(|open| ptr::eq(open, ended))
+            });
     }
 }
 
@@ -131,6 +148,8 @@ impl Bus {
         rule: &MatchRule<'static>,
         stream: &mut Stream,
     ) -> Option<(&'static Connection, Message)> {
+        let mut followed = false;
+
         loop {
             let (connection, messages) = stream.as_mut()?;
 
@@ -150,10 +169,15 @@ impl Bus {
 
                 // the ended stream stays until a new one can be made, and ends again at once
                 None => {
-                    thread::sleep(FOLLOW_DELAY);
+                    // as soon as it can, nobody answers a call to an owned name until then
+                    if followed {
+                        self.slot.wait_past(connection);
+                    }
 
-                    if let Some(followed) = self.subscribe(rule) {
-                        *stream = Some(followed);
+                    followed = true;
+
+                    if let Some(fresh) = self.subscribe(rule) {
+                        *stream = Some(fresh);
                     }
                 }
             }
